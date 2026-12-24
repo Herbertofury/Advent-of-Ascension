@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 from pathlib import Path
 import zipfile
 
@@ -50,12 +51,30 @@ def validate_inventory(inventory):
     return expected
 
 
+def open_regular(path, mode='rb', **kwargs):
+    """Open only a regular file, following existing regular-file symlinks."""
+    path = Path(path)
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise ValueError('Expected a regular file: ' + str(path))
+    # A POSIX FIFO substituted after the preflight must not block open().
+    # The opened descriptor, not merely the path, determines its actual type.
+    flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError('Expected a regular file: ' + str(path))
+        return os.fdopen(fd, mode, **kwargs)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def verify(jar, inventory):
     jar = Path(jar)
     expected = validate_inventory(inventory)
     # Hash and inspect the same opened object. Reopening the path can combine a
     # digest from an old candidate with members from a concurrently replaced JAR.
-    with jar.open('rb') as candidate:
+    with open_regular(jar) as candidate:
         identity = file_identity(os.fstat(candidate.fileno()))
         if identity[2] != inventory['artifact']['bytes']:
             raise ValueError('Complete local JAR length differs')
@@ -88,7 +107,9 @@ def main():
     parser.add_argument('--artifact', required=True)
     parser.add_argument('--inventory', required=True)
     args = parser.parse_args()
-    print(json.dumps(verify(args.artifact, json.loads(Path(args.inventory).read_text(encoding='utf-8')))))
+    with open_regular(args.inventory, 'r', encoding='utf-8') as expected:
+        inventory = json.load(expected)
+    print(json.dumps(verify(args.artifact, inventory)))
 
 
 if __name__ == '__main__':
