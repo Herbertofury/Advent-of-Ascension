@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import zipfile
 
@@ -19,11 +20,39 @@ def file_identity(stat):
     return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
 
+def valid_digest(value):
+    return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value) is not None
+
+
+def valid_length(value, minimum=0):
+    return type(value) is int and value >= minimum
+
+
+def validate_inventory(inventory):
+    # A JSON boolean or float can compare equal to an integer in Python. Do not
+    # turn malformed or empty evidence into a successful artifact receipt.
+    if not isinstance(inventory, dict):
+        raise ValueError('Invalid expected artifact inventory')
+    artifact = inventory.get('artifact')
+    if not isinstance(artifact, dict) or not valid_length(artifact.get('bytes'), 1) or not valid_digest(artifact.get('sha256')):
+        raise ValueError('Invalid expected artifact identity')
+    expected = inventory.get('members')
+    count = inventory.get('memberCount')
+    if not isinstance(expected, list) or not valid_length(count, 1) or len(expected) != count:
+        raise ValueError('Incomplete or ambiguous expected member inventory')
+    names = set()
+    for row in expected:
+        if (not isinstance(row, dict) or not isinstance(row.get('path'), str) or not row['path']
+                or not valid_length(row.get('bytes')) or not valid_digest(row.get('sha256'))
+                or row['path'] in names):
+            raise ValueError('Incomplete or ambiguous expected member inventory')
+        names.add(row['path'])
+    return expected
+
+
 def verify(jar, inventory):
     jar = Path(jar)
-    expected = inventory['members']
-    if len(expected) != inventory['memberCount'] or len({row['path'] for row in expected}) != len(expected):
-        raise ValueError('Incomplete or ambiguous expected member inventory')
+    expected = validate_inventory(inventory)
     # Hash and inspect the same opened object. Reopening the path can combine a
     # digest from an old candidate with members from a concurrently replaced JAR.
     with jar.open('rb') as candidate:
